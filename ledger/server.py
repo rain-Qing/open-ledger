@@ -7,6 +7,8 @@
   * 家庭成员共用一本账，每人独立账号登录，每条记录带「归属 / 谁录的」
   * 金额全部以「分」为整数存储，避免浮点误差
   * 密码 PBKDF2-SHA256(200k)；会话为服务端随机 token，HttpOnly + SameSite=Lax
+  * 登录限速按来源 IP 分桶：经反代时须设 LEDGER_TRUST_PROXY=1，否则 IP 恒为 127.0.0.1
+    （此时 ip 桶全站共用，任何人失败 40 次即可把全家锁 10 分钟）
   * AI 记账：调用智谱 GLM，带 reasoning_effort=low（这是自研才有的话语权）
     GLM-5.3-Flash 是原生多模态，同一套接口既能啃一句话，也能啃支付截图/小票
 """
@@ -1292,6 +1294,17 @@ _attempts = {}                # key -> (count, first_ts)
 _attempt_lock = threading.Lock()
 _attempt_last_gc = 0.0
 
+# 反代后取真实来源 IP 的开关。
+#
+# 为什么必须显式开：Caddy 把后端绑在 127.0.0.1，`client_address` 于是恒为 127.0.0.1，
+# ip 桶（40 次/10 分钟）变成**全站共用一个桶** —— 任何人拿不存在的用户名失败 40 次，
+# 全家 10 分钟登不上，一个 curl 循环就够，不需要任何凭据（2026-12-04 审查 S1）。
+# 而 `X-Real-IP` 是客户端可伪造的请求头：只要有办法直连后端（或反代配错），
+# 伪造它就能每次换个 IP 把三个桶全部绕开。所以只在「开关已开」且「请求确实来自本机」时采信，
+# 默认关闭＝行为与修复前一致但至少不再被伪造头骗；生产 systemd 里显式打开。
+TRUST_PROXY = os.environ.get("LEDGER_TRUST_PROXY") == "1"
+_TRUSTED_PEERS = ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+
 
 def _attempt_keys(ip, username):
     return (("pair", "%s|%s" % (ip, username)),
@@ -1785,6 +1798,23 @@ class Handler(BaseHTTPRequestHandler):
             return None
         m = c.get("sid")
         return m.value if m else None
+
+    def _client_ip(self):
+        """登录限速用的来源 IP。
+
+        直连（无反代）时 `client_address` 就是真实来源，可信。
+        经 Caddy 反代时它是 127.0.0.1，此时只有显式打开 LEDGER_TRUST_PROXY
+        才采信 `X-Real-IP` —— 见 TRUST_PROXY 处注释：不设开关就采信，
+        等于把「换个伪造头就能绕过全部三个桶」的能力白送。
+        """
+        peer = self.client_address[0]
+        if TRUST_PROXY and peer in _TRUSTED_PEERS:
+            forwarded = (self.headers.get("X-Real-IP") or "").strip()
+            # 只认单个 IPv4/IPv6 字面量：逗号链（X-Forwarded-For 风格）取第一段会
+            # 被伪造出任意长度，空白/超长值拿去做 dict key 也没有意义。
+            if forwarded and len(forwarded) <= 45 and re.fullmatch(r"[0-9a-fA-F:.]+", forwarded):
+                return forwarded
+        return peer
 
     def _user(self):
         token = self._cookie_token()
@@ -2419,7 +2449,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/login":
             username = (body.get("username") or "").strip()
             password = body.get("password") or ""
-            ip = self.client_address[0]
+            ip = self._client_ip()
             if too_many_attempts(ip, username):
                 return self._err("尝试次数过多，请 10 分钟后再试", 429)
             with db() as conn:

@@ -7,6 +7,10 @@ Type=simple
 WorkingDirectory=/opt/ledger
 Environment=LEDGER_HOME=/opt/ledger
 Environment=LEDGER_PORT=9103
+# 反代后 client_address 恒为 127.0.0.1；不开这个开关，登录限速的 ip 桶会全站共用，
+# 任何人失败 40 次就能把全家锁 10 分钟。Caddy 侧必须配 header_up X-Real-IP {remote_host}
+# （deploy/caddy/jizhang.caddy.example 已带）。后端只绑 127.0.0.1，外部无法伪造该头。
+Environment=LEDGER_TRUST_PROXY=1
 ExecStart=/usr/bin/python3 /opt/ledger/server.py
 Restart=always
 RestartSec=3

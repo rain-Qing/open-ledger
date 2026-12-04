@@ -93,9 +93,9 @@ class Client:
         self.base = base
         self.sid = None
 
-    def req(self, method: str, path: str, body=None):
+    def req(self, method: str, path: str, body=None, headers=None):
         data = json.dumps(body).encode() if body is not None else None
-        headers = {}
+        headers = dict(headers or {})
         if data is not None:
             headers["Content-Type"] = "application/json"
         if self.sid:
@@ -125,8 +125,8 @@ class Client:
     def get(self, p):
         return self.req("GET", p)
 
-    def post(self, p, body=None):
-        return self.req("POST", p, body if body is not None else {})
+    def post(self, p, body=None, headers=None):
+        return self.req("POST", p, body if body is not None else {}, headers)
 
     def patch(self, p, body):
         return self.req("PATCH", p, body)
@@ -339,6 +339,90 @@ def b3(c: Ctx):
     st, data = cli.post("/api/login", {"username": name, "password": "bad-password"})
     c.eq(st, 429, "第 9 次被限流（429）")
     c.contains(data.get("error", ""), "次数过多", "限流提示文案")
+
+
+@case("B 认证与权限", "限速默认不采信 X-Real-IP：伪造头绕不开 ip 桶（S1 回归）")
+def b3b(c: Ctx):
+    """主实例没开 LEDGER_TRUST_PROXY。
+
+    这条钉的是**默认行为**：反代后 client_address 恒为 127.0.0.1，此时如果
+    无条件采信 X-Real-IP，任何人都能每次换个伪造值把 ip 桶清空。
+    所以默认必须不采信 —— 宁可退化成「全站共用一个桶」（那是 S1 修好前的行为，
+    由 b3c 那条在开了开关的实例上验证分桶），也不能开一个伪造头就能绕的口子。
+    """
+    cli = Client(c.base)
+    codes = []
+    for i in range(8):
+        st, _ = cli.post("/api/login", {"username": "no-such-user", "password": "x"},
+                         headers={"X-Real-IP": f"10.0.0.{i + 1}"})
+        codes.append(st)
+    c.eq(codes, [401] * 8, "伪造 8 个不同 X-Real-IP，前 8 次仍全是 401")
+    # 关键：换第 9 个伪造 IP 依然被限 —— 说明桶按真实 peer（127.0.0.1）计，没被头骗过
+    st, _ = cli.post("/api/login", {"username": "no-such-user", "password": "x"},
+                     headers={"X-Real-IP": "10.0.0.99"})
+    c.eq(st, 429, "第 9 次换了伪造 IP 仍被限流（未采信该头）")
+
+
+@case("B 认证与权限", "开了 TRUST_PROXY：不同来源 IP 各自分桶，互不锁死（S1 回归）")
+def b3c(c: Ctx):
+    """在开了 LEDGER_TRUST_PROXY=1 的独立实例上验证。
+
+    这是 S1 的核心验收：修复前经反代 ip 桶全站共用，攻击者拿不存在的用户名
+    失败 40 次就能把全家锁 10 分钟。修复后按 X-Real-IP 分桶，
+    别人的失败次数不该把你的 IP 挤爆。
+    """
+    src = Path(c.workdir) / "server.py"
+    workdir = Path(tempfile.mkdtemp(prefix="ledger_trust_"))
+    port = free_port()
+    proc = None
+    try:
+        proc, base = start_server(src.parent, workdir, port,
+                                  extra_env={"LEDGER_TRUST_PROXY": "1"})
+        logpath = workdir / "server.log"
+        admin_pwd = ""
+        for _ in range(50):
+            txt = logpath.read_text(encoding="utf-8", errors="replace") if logpath.exists() else ""
+            if "管理员账号 admin / " in txt:
+                admin_pwd = txt.split("管理员账号 admin / ", 1)[1].split()[0]
+                break
+            time.sleep(0.05)
+        c.ok(admin_pwd, "trust-proxy 实例起来了并拿到初始密码")
+
+        cli = Client(base)
+        # 攻击者：来自 203.0.113.7，对着不存在的用户名猛试
+        for _ in range(40):
+            cli.post("/api/login", {"username": "no-such-user", "password": "x"},
+                     headers={"X-Real-IP": "203.0.113.7"})
+        st, _ = cli.post("/api/login", {"username": "no-such-user", "password": "x"},
+                         headers={"X-Real-IP": "203.0.113.7"})
+        c.eq(st, 429, "攻击者自己的 IP 被限流")
+
+        # 家人：来自另一个 IP，账号正确 —— 必须还能正常登录
+        st, _ = cli.post("/api/login", {"username": "admin", "password": admin_pwd},
+                         headers={"X-Real-IP": "198.51.100.9"})
+        c.eq(st, 200, "另一个来源 IP 不受攻击者影响，正常登录成功（分桶隔离）")
+
+        # 攻击者 IP 上换个没失败过的账号名：ip 桶此刻停在 39（前面第 40 次请求在
+        # user 桶 19→20 就短路返回了，note_attempt 没被调用），所以这发是 401 而不是 429。
+        # 刻意不断言它是 429 —— 那取决于三个桶的短路顺序，是实现细节不是契约；
+        # 上面那条「另一个 IP 不受影响」才是 S1 的验收点。
+        st, _ = cli.post("/api/login", {"username": "admin", "password": "wrong"},
+                         headers={"X-Real-IP": "203.0.113.7"})
+        c.eq(st, 401, "攻击者 IP 换新账号名，ip 桶 39 < 40，这发记 401")
+
+        # 畸形头不该被当成合法 IP：空值、空白、带逗号的链、超长
+        for bad_ip in ("", "  ", "1.2.3.4, 5.6.7.8", "x" * 60):
+            st, _ = cli.post("/api/login", {"username": "admin", "password": admin_pwd},
+                             headers={"X-Real-IP": bad_ip})
+            c.eq(st, 200, f"畸形 X-Real-IP {bad_ip[:14]!r} 回落到 peer，不误伤")
+    finally:
+        if proc:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                proc.kill()
+        shutil.rmtree(workdir, ignore_errors=True)
 
 
 @case("B 认证与权限", "/api/meta 只暴露真人账号与三套分类树")
@@ -2480,11 +2564,14 @@ def md5(p: Path) -> str:
     return hashlib.md5(p.read_bytes()).hexdigest()
 
 
-def start_server(src: Path, workdir: Path, port: int):
+def start_server(src: Path, workdir: Path, port: int, extra_env=None):
     """在临时目录起一份独立实例：拷 server.py + 整个 www/（静态资源一起带上）。
 
     别只拷 index.html —— 加静态资源（图标之类）时会漏，测出来是 404，
     而线上其实是好的，白白误导一轮排查。
+
+    extra_env：临时追加/覆盖环境变量。S1 的限速分桶用例要一份开了
+    LEDGER_TRUST_PROXY 的实例，而主实例刻意不开（默认行为必须是「不采信伪造头」）。
     """
     (workdir / "www").mkdir(parents=True, exist_ok=True)
     shutil.copy(src / "server.py", workdir / "server.py")
@@ -2502,6 +2589,7 @@ def start_server(src: Path, workdir: Path, port: int):
     # 中文日志会变成乱码、连初始管理员密码都匹配不到。强制子进程用 UTF-8。
     env = dict(os.environ, LEDGER_HOME=str(workdir), LEDGER_PORT=str(port),
                LEDGER_AI_MOCK="1", PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+    env.update(extra_env or {})
     # 服务端日志写文件，不要用 PIPE：PIPE 没人读，缓冲区（64KB）一满，
     # 子进程就阻塞在 write 上，所有请求跟着挂死——现象是「测试莫名其妙卡住十几秒甚至超时」。
     # S-04 加了访问日志之后这里立刻踩到过。写文件既不会阻塞，起不来时也能翻日志。
