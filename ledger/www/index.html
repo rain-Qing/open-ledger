@@ -713,10 +713,20 @@ button:disabled:active{transform:none}
 <script>
 "use strict";
 const $ = (s, r = document) => r.querySelector(s);
-/* 本地时区的当前月份。不要用 toISOString()——那是 UTC，UTC+8 每月 1 号 0~8 点会算成上个月 */
+/* 固定 UTC+8 的「现在」。AGENTS §2 要求时区固定 UTC+8，不是「跟随设备」。
+   账本的「本月 / 今天」必须和服务端按 tx_date 归月的口径一致，否则人在国外时
+   记的账会落到「昨天」、月份框落到上个月，统计和明细对不上，还没有任何提示。
+   做法：取 UTC 毫秒数直接加 8 小时，再用 getUTC* 读——完全不依赖设备时区，
+   也就不需要处理夏令时和 getTimezoneOffset 的正负号。 */
+const CN_OFFSET_MS = 8 * 3600 * 1000;
+function cnNow() {
+  return new Date(Date.now() + CN_OFFSET_MS);
+}
+/* 当前月份。用 getUTC* 读上面那个偏移过的时间，别用 toISOString()
+   —— 那是 UTC，UTC+8 每月 1 号 0~8 点会算成上个月 */
 function nowMonth() {
-  const d = new Date();
-  return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0");
+  const d = cnNow();
+  return d.getUTCFullYear() + "-" + String(d.getUTCMonth() + 1).padStart(2, "0");
 }
 const state = {
   me: null, meta: null, tab: "add", month: nowMonth(),
@@ -873,15 +883,17 @@ function bindAmountInput(el) {
 const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g,
   ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
 /* 日期工具：筛选的快捷区间都从这里算。减月份时先落到 1 号再减，
-   否则 5-31 减 3 个月会溢出成 3-2，区间起点飘到下一个月 */
-const isoDate = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-`
-  + `${String(d.getDate()).padStart(2, "0")}`;
-const today = () => isoDate(new Date());
+   否则 5-31 减 3 个月会溢出成 3-2，区间起点飘到下一个月。
+   全部走 cnNow() + getUTC*：时间基准固定东八区，读法也固定 UTC，
+   这样设备时区怎么变，结果都一样（AGENTS §2）。 */
+const isoDate = d => `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-`
+  + `${String(d.getUTCDate()).padStart(2, "0")}`;
+const today = () => isoDate(cnNow());
 function daysAgo(n) {
-  const d = new Date(); d.setDate(d.getDate() - n); return isoDate(d);
+  const d = cnNow(); d.setUTCDate(d.getUTCDate() - n); return isoDate(d);
 }
 function monthsAgo(n) {
-  const d = new Date(); d.setDate(1); d.setMonth(d.getMonth() - n); return isoDate(d);
+  const d = cnNow(); d.setUTCDate(1); d.setUTCMonth(d.getUTCMonth() - n); return isoDate(d);
 }
 function toast(msg) {
   const t = $("#toast"); t.textContent = msg; t.classList.add("on");
@@ -1946,7 +1958,7 @@ const DATE_PRESETS = [
   ["30d", "近30天", () => [daysAgo(29), today()]],
   ["3m", "近3月", () => [monthsAgo(2), today()]],
   ["12m", "近12月", () => [monthsAgo(11), today()]],
-  ["year", "今年", () => [new Date().getFullYear() + "-01-01", today()]],
+  ["year", "今年", () => [cnNow().getUTCFullYear() + "-01-01", today()]],
 ];
 
 /* 从 start/end 反推该高亮哪枚胶囊（字符串反推不出「自定义」，所以兜底 custom） */
@@ -2666,7 +2678,7 @@ async function loadList() {
           .reduce((s, t) => s + (t.remain_cents == null ? t.amount_cents : t.remain_cents), 0);
         const label = netExp === exp ? "支出 " : "净支出 ";
         return `<div class="day">
-          <div class="day-hd"><span>${day.slice(5)} · ${"日一二三四五六"[new Date(day).getDay()]}</span>
+          <div class="day-hd"><span>${day.slice(5)} · ${"日一二三四五六"[new Date(day).getUTCDay()]}</span>
             <span>${netExp ? label + money(netExp) : ""}</span></div>
           ${items.map(t => txRowHTML(t, false, showOwner)).join("")}
         </div>`;
@@ -2800,7 +2812,7 @@ function openEdit(id, items) {
         <div class="rs-t">${(t.link_count || 0) > 1
           ? (t.offset_kind === "reimb" ? "报销冲抵 " : "冲抵 ") + t.link_count + " 笔支出"
           : (t.parent_id
-             ? (t.offset_kind === "reimb" ? "报销冲抵 " : "冲抵 ") + t.parent_date + " " + t.parent_cat_parent + " · " + t.parent_category + " " + money(t.parent_amount)
+             ? (t.offset_kind === "reimb" ? "报销冲抵 " : "冲抵 ") + t.parent_date + " " + esc(t.parent_cat_parent) + " · " + esc(t.parent_category) + " " + money(t.parent_amount)
              : (t.offset_kind === "reimb" ? "无主报销（没有关联支出）" : "无主退款（没有关联支出）"))}</div>
         <div class="rs-s">${(t.link_count || 0) > 1
           ? "统计里按各笔原消费的分类分别抵扣"
@@ -2826,7 +2838,7 @@ function openEdit(id, items) {
     const p = e.target.value;
     const list = tree[p];
     if (!list) return;              // 从原单继承来的分类，没有可选子类
-    $("#e-cat").innerHTML = list.map(s => `<option>${s}</option>`).join("");
+    $("#e-cat").innerHTML = list.map(s => `<option>${esc(s)}</option>`).join("");
   };
   // 冲抵记录改分类 = 改原单分类，这里直接把原单编辑页拉出来，省得自己去找那一天
   const goParent = $("#e-go-parent");
@@ -2969,7 +2981,7 @@ function renderLinks() {
     ${state.alloc.length ? state.alloc.map((x, i) => `
       <div class="alloc">
         <div class="a-top">
-          <span class="a-cat">${x.tx_date.slice(5)} ${x.cat_parent} · ${x.category}</span>
+          <span class="a-cat">${x.tx_date.slice(5)} ${esc(x.cat_parent)} · ${esc(x.category)}</span>
           <span class="hint">原额 ${money(x.parent_cents)}</span>
         </div>
         ${x.note ? `<div class="a-note">${esc(x.note)}</div>` : ""}
@@ -3013,7 +3025,7 @@ function renderLinks() {
       const taken = new Set(state.alloc.map(x => x.parent_id));
       const items = (r.items || []).filter(x => !taken.has(x.id));
       picker.innerHTML = items.length
-        ? `<div class="chips">${items.map(x => `<button class="chip" data-pick="${x.id}">${x.tx_date.slice(5)} ${x.category} ${money(x.remain_cents)}</button>`).join("")}</div>`
+        ? `<div class="chips">${items.map(x => `<button class="chip" data-pick="${x.id}">${x.tx_date.slice(5)} ${esc(x.category)} ${money(x.remain_cents)}</button>`).join("")}</div>`
         : '<div class="hint">近 30 天没有还能冲抵的支出。</div>';
       picker.querySelectorAll("[data-pick]").forEach(b => b.onclick = () => {
         const it = items.find(x => String(x.id) === b.dataset.pick);
@@ -3150,7 +3162,7 @@ function pieBlock(rows, emptyText) {
       <div class="pie-legend">
         ${rows.map(r => `<div class="pl-row">
           <span class="pl-dot" style="background:${r.color}"></span>
-          <span class="pl-name">${r.label}</span>
+          <span class="pl-name">${esc(r.label)}</span>
           <span class="pl-val mono">${money(r.value)}</span>
           <span class="pl-pct">${(r.value / total * 100).toFixed(0)}%</span>
         </div>`).join("")}
@@ -3866,7 +3878,7 @@ async function renderMe() {
   $("#view").innerHTML = `
     <div class="card">
       <h3>当前账号</h3>
-      <div class="spread"><span>${me.display_name}</span><span class="hint">${me.username}</span></div>
+      <div class="spread"><span>${esc(me.display_name)}</span><span class="hint">${esc(me.username)}</span></div>
     </div>
 
     <div class="card">

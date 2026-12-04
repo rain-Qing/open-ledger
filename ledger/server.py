@@ -237,6 +237,10 @@ def _validate_category_config(cfg):
             parent = str(parent).strip()[:12]
             if not parent:
                 return None, "一级分类名不能为空"
+            # 分类名会被前端插进 innerHTML（明细行、冲抵分配、候选胶囊、饼图图例），
+            # 前端已逐处 esc()，这里再拒掉会改变 HTML 结构的字符：漏一处也不会变成可执行的洞。
+            if any(ch in parent for ch in _UNSAFE_NAME_CHARS):
+                return None, "一级分类名不能包含 < > & \" ' 这类符号"
             if not isinstance(node, dict) or not isinstance(node.get("subs"), list) \
                     or not node["subs"]:
                 return None, f"「{parent}」至少要有一个二级分类"
@@ -245,6 +249,8 @@ def _validate_category_config(cfg):
                 s = str(s).strip()[:12]
                 if not s:
                     return None, f"「{parent}」的子类名不能为空"
+                if any(ch in s for ch in _UNSAFE_NAME_CHARS):
+                    return None, f"「{parent}」的子类名不能包含 < > & \" ' 这类符号"
                 if s in subs:
                     return None, f"「{parent}」下子类「{s}」重复"
                 subs.append(s)
@@ -1092,6 +1098,29 @@ def tx_filter(qs):
 
 
 AMOUNT_MAX_CENTS = 100_000_000       # 100 万元，与前端 AMOUNT_MAX_CENTS 同源
+
+# 名称类字段（账号显示名、分类名）不允许出现的字符。
+#
+# 为什么服务端也要卡：前端已经对每个渲染点做了 esc()，但 index.html 有 30 多处
+# innerHTML 赋值，靠人记住「每一处都要转义」不现实 —— 2026-12-04 审查就找出 6 处漏的。
+# 存储型 XSS 的成本在写入侧最低：这里拒掉，注入载荷根本进不了库，
+# 前端漏一处也不会变成可执行的洞。
+# 只禁真正会改变 HTML 结构的 5 个字符，不做 Unicode 白名单：
+# 中文名、emoji、带空格的名字都得能正常用。
+_UNSAFE_NAME_CHARS = '<>&"\''
+
+
+def check_name(v, field="名称", maxlen=20):
+    """清洗并校验名称类字段。返回 (值, 错误信息)；错误信息为 None 表示通过。"""
+    s = str(v or "").strip()
+    if not s:
+        return None, f"{field}不能为空"
+    if len(s) > maxlen:
+        return None, f"{field}不能超过 {maxlen} 个字符"
+    bad = [ch for ch in s if ch in _UNSAFE_NAME_CHARS]
+    if bad:
+        return None, "%s不能包含 %s 这类符号" % (field, " ".join(sorted(set(bad))))
+    return s, None
 
 
 def parse_cents(v, field="金额"):
@@ -2539,7 +2568,9 @@ class Handler(BaseHTTPRequestHandler):
             if not u["is_admin"]:
                 return self._err("仅管理员可添加账号", 403)
             username = (body.get("username") or "").strip().lower()
-            display = (body.get("display_name") or username).strip()
+            display, err = check_name(body.get("display_name") or username, "显示名", 20)
+            if err:
+                return self._err(err, code="name_invalid")
             pwd = body.get("password") or ""
             if not re.fullmatch(r"[a-z0-9_]{3,20}", username):
                 return self._err("用户名只能用小写字母、数字、下划线，3-20 位")
