@@ -20,7 +20,11 @@ ledger.example.com {
 	header {
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
 		X-Content-Type-Options "nosniff"
-		X-Frame-Options "SAMEORIGIN"
+		# DENY，不是 SAMEORIGIN。账本单文件、零 iframe，站内也从不自嵌，
+		# SAMEORIGIN 那点「自己嵌自己」的能力用不上。应用（server.py）自己发的
+		# 就是 DENY，这里必须一致 —— Caddy 的 header 是替换语义，写 SAMEORIGIN
+		# 会把应用的 DENY 盖掉，弱的那个成为最终值。
+		X-Frame-Options "DENY"
 		Referrer-Policy "same-origin"
 		X-Robots-Tag "noindex, nofollow"
 		-Server
